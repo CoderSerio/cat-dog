@@ -1,0 +1,12 @@
+# Training copies of photos in the test set (cat.1930, cat.1639 respectively)
+data/train/cat/cat.10052.jpg
+data/train/cat/cat.10273.jpg
+# Training copy of dog.1273 in the validation set
+data/train/dog/dog.980.jpg
+# Extra training copies of cat.11706 and dog.180
+data/train/cat/cat.11974.jpg
+data/train/dog/dog.74.jpg
+# Three versions of the same "PHOTO UNAVAILABLE" placeholder
+data/train/cat/cat.11565.jpg
+data/train/dog/dog.10401.jpg
+data/train/dog/dog.10797.jpg
