@@ -1,75 +1,121 @@
-import os
+"""Train, evaluate or run the cat/dog classifier on one photo."""
+
+import argparse
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import joblib
 import numpy as np
 from PIL import Image
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
 from sklearn.linear_model import LogisticRegression
-import tkinter as tk
+from sklearn.metrics import confusion_matrix
 
-# 假设图片统一缩放到100x100像素
+from features import extract_features, make_estimator
 
 
-def load_images_from_folders(folder_path, label):
-    images = []
+ROOT = Path(__file__).resolve().parents[1]
+CLASSES = ("cat", "dog")
+
+
+def pixel_features(path):
+    with Image.open(path) as image:
+        rgb = image.convert("RGB").resize((100, 100), Image.Resampling.LANCZOS)
+    return np.asarray(rgb, dtype=np.float64).ravel() / 255.0
+
+
+def model_file(method):
+    return ROOT / "model" / f"{method}.joblib"
+
+
+def feature_vector(method, photo):
+    if method == "pixels":
+        return pixel_features(photo)
+    return extract_features(photo)
+
+
+def dataset(split, method):
+    directory = ROOT / "data" / split
+    excluded = set()
+    if split == "train":
+        manifest = ROOT / "data" / "train-exclusions.txt"
+        excluded = {line for line in manifest.read_text().splitlines() if line and not line.startswith("#")}
+    paths = []
     labels = []
+    for label, animal in enumerate(CLASSES):
+        examples = [path for path in sorted((directory / animal).glob("*.jpg"))
+                    if path.relative_to(ROOT).as_posix() not in excluded]
+        if not examples:
+            raise ValueError(f"No images in {directory / animal}")
+        paths.extend(examples)
+        labels.extend([label] * len(examples))
 
-    for img_name in os.listdir(folder_path):
-        img_path = os.path.join(folder_path, img_name)
-        img = Image.open(img_path).convert('RGB')
-
-        # 将图片缩放到指定大小
-        desired_size = (100, 100)
-        img_resized = img.resize(desired_size, Image.Resampling.LANCZOS)
-
-        # 转换为numpy数组并归一化到[0,1]
-        img_nd_arr = np.array(img_resized) / 255.0
-        images.append(img_nd_arr.flatten())
-        labels.append(label)
-
-    images_nd_arr = np.array(images)
-    labels_nd_arr = np.array(labels)
-
-    print('shape', images_nd_arr.shape)
-
-    return images_nd_arr, labels_nd_arr
+    first = feature_vector(method, paths[0])
+    # Preallocate so the raw-pixel baseline never holds two copies of the matrix.
+    dtype = first.dtype if method == "hog" else np.float64
+    matrix = np.empty((len(paths), first.size), dtype=dtype)
+    matrix[0] = first
+    for index, path in enumerate(paths[1:], start=1):
+        matrix[index] = feature_vector(method, path)
+    return matrix, np.array(labels)
 
 
-train_cat_folder = 'data/train/cat'
-train_dog_folder = 'data/train/dog'
+def report(model, split, method):
+    matrix, labels = dataset(split, method)
+    guesses = model.predict(matrix)
+    correct = np.count_nonzero(guesses == labels)
+    print(f"{split}: {correct}/{len(labels)} correct ({correct / len(labels):.1%})")
+    print("Confusion matrix (rows: actual cat/dog, columns: predicted cat/dog)")
+    print(confusion_matrix(labels, guesses, labels=[0, 1]))
 
-x_train_cat, y_train_cat = load_images_from_folders(train_cat_folder, 0)
-x_train_dog, y_train_dog = load_images_from_folders(train_dog_folder, 1)
 
-# 合并数据集
-x_train = np.concatenate([x_train_cat, x_train_dog], axis=0)
-y_train = np.concatenate([y_train_cat, y_train_dog])
+def train(method):
+    matrix, labels = dataset("train", method)
+    if method == "hog":
+        model = make_estimator()
+    else:
+        model = LogisticRegression(solver="saga", C=0.1, max_iter=30, random_state=42)
+    model.fit(matrix, labels)
+    del matrix
+    report(model, "validate", method)
+    path = model_file(method)
+    path.parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        fitted = Path(temp) / path.name
+        joblib.dump(model, fitted, compress=3)
+        fitted.replace(path)
+    print(f"Saved {path}")
 
-# 对于逻辑回归，标签需要被编码为二元形式
-le = LabelEncoder()
-y_train_encoded = le.fit_transform(y_train)
 
-# 分割训练集和验证集（或测试集）
-x_train, x_test, y_train, y_test = train_test_split(
-    x_train, y_train_encoded, test_size=0.2, random_state=42)
+def predict_photo(model, method, photo):
+    features = feature_vector(method, photo)
+    return CLASSES[int(model.predict(features.reshape(1, -1))[0])]
 
-# 创建逻辑回归模型
-# 求解器设置为saga，对大规模的稀疏数据又更好的处理
-# 这里出现了一个问题时，一直没有收敛，反复振荡，推断可能是有一些干扰的特征，我们加大一下正则化惩罚力度C
-estimator = LogisticRegression(max_iter=30, solver='saga', C=0.1)
 
-# 训练模型
-estimator.fit(x_train, y_train)
-joblib.dump(estimator, 'model/cat-dog.pkl')
-# 预测（这里假设我们已经有了测试集）
-# x_test_cat, y_test_cat 和 x_test_dog, y_test_dog 应该按照类似的方式加载和合并
-# ...
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model", choices=("hog", "hog-logistic", "pixels"), default="hog",
+        help="hog uses an RBF SVM; hog-logistic and pixels use the original logistic regression",
+    )
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--evaluate", action="store_true", help="score a saved model on data/test")
+    action.add_argument("--predict", type=Path, metavar="PHOTO", help="classify one image")
+    args = parser.parse_args()
+    if not args.evaluate and args.predict is None:
+        train(args.model)
+        return
+    path = model_file(args.model)
+    if not path.is_file():
+        parser.exit(1, f"Train this model first with: python src/index.py --model {args.model}\n")
+    model = joblib.load(path)
+    if args.evaluate:
+        report(model, "test", args.model)
+    else:
+        try:
+            print(predict_photo(model, args.model, args.predict))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Could not classify {args.predict}: {error}\n")
 
-# 验证模型性能
-accuracy = estimator.score(x_test, y_test)
-# 试了下，逻辑回归在这个场景下，似乎只能达到 59.5%
-print("准确率:", accuracy)
 
-# 可视化校验
-window = tk.Tk()
-window.title("Cat-Dog")
+if __name__ == "__main__":
+    main()
